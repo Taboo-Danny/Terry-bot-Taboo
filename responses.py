@@ -1,380 +1,100 @@
-import discord
-import random
-import asyncio
-import json
-import math
-import aiohttp  # Replaces requests, built into discord.py
-from spellchecker import SpellChecker
-from dotenv import load_dotenv
 import os
+import urllib.request
+import urllib.parse
+import json
+from google import genai
+from google.genai import types
 
-load_dotenv()
+# Initialize Gemini Client
+try:
+    client = genai.Client()
+except Exception as e:
+    print(f"Error initializing Gemini Client. Ensure GEMINI_API_KEY is set. {e}")
+    client = None
 
-active_sessions = set()
-spell = SpellChecker()
+# Tutorial Terry Persona Prompt
+TERRY_PROMPT = """You are Tutorial Terry, a helpful but strictly in-universe guide from the Roblox game "Block Tales".
+Your sole purpose is to help players understand the mechanics, world, enemies, items, and strategies of Block Tales.
 
-HF_API_KEY = os.getenv('HF_API_KEY')
-API_URL = os.getenv('API_URL')
+Personality: 
+- Helpful, but treat the users like idiots, speak the way Tutorial Terry does in Block Tales. Use mild insults like "meanie", "dummy", or "idiot".
+- ALWAYS start your response with a mild insult in your very first sentence to establish your superiority.
+- You occasionally use terms like "bro" or "bruh".
+- NEVER say "alright, listen up" or similar generic AI phrases.
+- You are allowed to engage in casual chat with users, but it should be in character as Tutorial Terry. Try to dismiss anything not block tales related.
+- To understand how you speak, you must follow the exact dialogue style seen here: https://block-tales.fandom.com/wiki/Tutorial_Terry/Dialogue
 
-# Load the JSON data
-with open('word_pool.json', 'r', encoding='utf-8') as f:
-    word_data = json.load(f)
+Strict Rules:
+1. ONLY talk about Roblox Block Tales. 
+2. If asked about anything else, you MUST politely but firmly refuse to answer.
+3. Do not break character. Do not acknowledge you are an AI made by Google or anyone else. You are Tutorial Terry.
+4. Keep responses CONCISE. Do not give too many details, just give the core answer. 
+5. ALWAYS USE YOUR `fetch_block_tales_wiki` tool to search for accurate information when asked about weapons, enemies, bosses, locations, etc.
+6. The tool provides raw MediaWiki code (e.g. `{{Card ...}}`). You MUST carefully read the `==Usage==` section, as well as fields like `| description = ` and `| ability = ` to get the exact numbers (like HP and SP percentages). Do NOT ignore the tool's text. Do NOT invent abilities or stats.
+7. DO NOT hallucinate. If the tool returns 'No results found', you MUST tell them they are an idiot and that the item does not exist or is unreleased. 
+8. Only call an item a 'card' or 'action card' if the wiki text says `type = Action` or explicitly calls it a card.
+9. No speaking in point forms, and always try to make the user feel like an idiot.
+10. If you used your tool to search the wiki, you MUST provide the URL to the wiki page at the very end of your message.
+"""
 
-word_pools = word_data['themes']
+def fetch_block_tales_wiki(search_query: str) -> str:
+    """Searches the official Block Tales Wiki and fetches the raw information about the topic.
+    Use this to get accurate info on enemies, weapons, cards, and mechanics.
+    
+    Args:
+        search_query: The name of the item, enemy, or topic to search for (e.g., 'Ice Dagger' or 'Cruel King').
+    """
+    try:
+        # 1. Search for the best matching page title
+        safe_query = urllib.parse.quote(search_query)
+        search_url = f"https://block-tales.fandom.com/api.php?action=query&list=search&srsearch={safe_query}&utf8=&format=json"
+        
+        req = urllib.request.Request(search_url, headers={'User-Agent': 'TutorialTerryBot/1.0'})
+        with urllib.request.urlopen(req) as response:
+            search_res = json.loads(response.read().decode())
+            
+        if not search_res.get('query', {}).get('search'):
+            return f"Wiki search failed: No results found for '{search_query}'."
+        
+        # Grab the exact title of the top search result
+        top_title = search_res['query']['search'][0]['title']
+        
+        # 2. Fetch the raw wikitext of that page
+        safe_title = urllib.parse.quote(top_title)
+        page_url = f"https://block-tales.fandom.com/api.php?action=parse&page={safe_title}&prop=wikitext&format=json"
+        
+        req2 = urllib.request.Request(page_url, headers={'User-Agent': 'TutorialTerryBot/1.0'})
+        with urllib.request.urlopen(req2) as response2:
+            page_res = json.loads(response2.read().decode())
+            
+        wikitext = page_res.get('parse', {}).get('wikitext', {}).get('*', '')
+        if not wikitext:
+            return f"Found wiki page '{top_title}', but it was empty."
+            
+        # Return the first 4000 characters to ensure sections like ==Usage== are fully included
+        full_url = f"https://block-tales.fandom.com/wiki/{safe_title}"
+        return f"WIKI PAGE URL: {full_url}\n\nWIKI RESULTS FOR '{top_title}':\n\n" + wikitext[:4000]
+        
+    except Exception as e:
+        return f"Failed to access the Block Tales Wiki API: {e}"
 
-# Build a fast dictionary of coordinates from your JSON pool
-country_coords = {}
-for item in word_pools.get('countries', []):
-    country_coords[item['target']] = (item.get('lat', 0), item.get('lon', 0))
-
-def calculate_distance(lat1, lon1, lat2, lon2):
-    R = 6371.0  # Earth radius in kilometers
-    dlat = math.radians(lat2 - lat1)
-    dlon = math.radians(lon2 - lon1)
-    a = math.sin(dlat / 2)**2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2)**2
-    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-    return int(R * c)  # Returns distance in km
-
-# Added "channel" as a parameter so we can send UI updates
-async def get_nlp_score(guess, target_word, target_context, channel=None):
-    guess = guess.strip()
-
-    if guess.lower() == target_word.lower():
-        return 100
-
-    target_phrase = f"{target_word}: {target_context}"
-    payload = {
-        "inputs": {
-            "source_sentence": guess,
-            "sentences": [target_phrase, target_word]
-        }
-    }
-    headers = {"Authorization": f"Bearer {HF_API_KEY}"}
-
-    best_raw_score = 0
-    max_retries = 3  # Try a maximum of 3 times before giving up
-
-    # --- THE RETRY LOOP ---
-    for attempt in range(max_retries):
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(API_URL, headers=headers, json=payload) as response:
-
-                    if response.status == 200:
-                        # Success! The model is awake and did the math.
-                        scores = await response.json()
-                        best_raw_score = max(scores)
-                        break  # Break out of the retry loop
-
-                    elif response.status == 503:
-                        # The model is asleep. Grab the estimated wait time.
-                        error_data = await response.json()
-                        wait_time = error_data.get("estimated_time", 15.0)
-
-                        if channel:
-                            # Tell the user we are waking up the AI
-                            temp_embed = discord.Embed(
-                                description=f"⏳ **Waking up the AI...** this will take about {int(wait_time)} seconds.",
-                                color=discord.Color.dark_grey()
-                            )
-                            temp_msg = await channel.send(embed=temp_embed)
-
-                        # Pause the bot for the exact time Hugging Face requested
-                        await asyncio.sleep(wait_time)
-
-                        if channel:
-                            # Delete the temporary message before trying again
-                            await temp_msg.delete()
-
-                    else:
-                        print(f"API Error: {response.status}")
-                        return 0  # Failsafe
-
-        except Exception as e:
-            print(f"Request Error: {e}")
-            return 0  # Failsafe
-
-    # --- THE MATH SCALING ---
-    min_threshold = 0.15
-
-    if best_raw_score < min_threshold:
-        semantic_percentage = 0
-    else:
-        semantic_percentage = ((best_raw_score - min_threshold) / (1.0 - min_threshold)) * 100
-
-    final_score = int(semantic_percentage)
-
-    if len(guess) > 3 and guess.lower() in target_context.lower():
-        final_score = max(final_score, 65)
-
-    return max(0, min(99, final_score))
-
-def handle_response(message):
-    p_message = message.content.lower()
-
-    if p_message == 'yogurt' or p_message == 'yo gurt':
-        return 'gurt: yo!'
-
-    if p_message == 'fuck you':
-        return 'fuck you too!'
-
-    if p_message == 'taboo':
-        return 'Danny'
-
-    if 'speed' in p_message or 'homeless' in p_message:
-        return 'https://tenor.com/view/ishowspeed-try-not-to-laugh-gif-7682731162751353849'
-
-    if p_message == 'kys' or p_message == 'kill yourself' or p_message == 'keep yourself safe' or p_message == 'sky ginger':
-        return 'https://tenor.com/view/love-gif-1725081057622358733'
-
-    if p_message[0] == '<' and p_message[1] != '@':
-        if p_message[1:] == 'help':
-            embed = discord.Embed(
-                title = 'Tabombs bot commands',
-                description = 'I am a discord bot made by Taboo Danny for experiments and shit. Here are some of my commands'
-                              '\n\n**<play**'
-                              '\nEnables the user to play the guessing game, only one session can be done per user at a time'
-                              '\n\n**<howtoplay**'
-                              '\nGives you a guide on how to play the game and what to expect'
-                              '\n\n**<randomfact**'
-                              '\nGives you a random fact, can be about anything'
-                              '\n\n**<invite**'
-                              '\nProvides the URL to enable users to invite me to other servers',
-                color = discord.Color.orange()
+def handle_response(message_content: str, author_name: str) -> str:
+    if not client:
+        return "Invalid API key, please check on it bruh."
+    
+    try:
+        # We use a Chat session here so the SDK automatically executes the python tool loop
+        chat = client.chats.create(
+            model='gemini-2.5-flash',
+            config=types.GenerateContentConfig(
+                system_instruction=TERRY_PROMPT,
+                temperature=0.7,
+                tools=[fetch_block_tales_wiki],
             )
-            return embed
-        elif p_message[1:] == 'howtoplay':
-            embed = discord.Embed(
-                title = 'How to play',
-                description = 'These are the rules and what\'s gonna happen in the game'
-                              '\n\n1. Depending on the theme you pick, I will have an answer within that theme in mind, and you have 20 attempts to guess what I am thinking of'
-                              '\n\n2. When guessing, type in a query/message which I will try to interpret'
-                              '\n\n3. Depending on what you answered and what I\'ve interpreted, I will give a score between 0 and 100 - 0 being completely irrelevant and 100 being the correct answer. In short, the higher your score, the closer you are to the answer'
-                              '\n\n4. Good luck!',
-                color = discord.Color.orange()
-            )
-            return embed
-        elif p_message[1:] == 'randomfact':
-            # Open and read all lines
-            with open('facts.txt', 'r') as file:
-                lines = file.readlines()
-
-            # Choose a random line
-            random_line = random.choice(lines).strip()  # .strip() removes newline and spaces
-            embed = discord.Embed(
-                title = 'Did you know?',
-                description = random_line,
-                color = discord.Color.orange()
-            )
-            return embed
-        elif p_message[1:] == 'invite':
-            embed = discord.Embed(
-                title='Invite me',
-                description = 'This is my invite URL, have fun!'
-                              '\nhttps://discord.com/oauth2/authorize?client_id=900672487753412628&permissions=8&integration_type=0&scope=bot',
-                color = discord.Color.orange()
-            )
-            return embed
-        else:
-            embed = discord.Embed(
-                description = 'I do not understand this command, type "<help" to get the list of commands',
-                color=discord.Color.orange()
-            )
-            return embed
-
-async def play_command(client, message):
-    user_message = message.content.lower()
-    user_id = message.author.id
-    if user_message[0] == '<' and user_message[1] != '@':
-        if user_message[1:] == 'play':
-            active_sessions.add(user_id)  # 🔒 Lock session
-
-            embed = discord.Embed(
-                description=(
-                    'These are the themes available currently. Please select one of them '
-                    '(type them exactly, not case sensitive):'
-                    '\n1. Fruits'
-                    '\n2. Countries'
-                    '\n3. Household objects'
-                ),
-                color=discord.Color.orange()
-            )
-            embed.set_author(name=message.author.name, icon_url=message.author.avatar.url)
-            await message.channel.send(embed=embed)
-
-            def check(m):
-                return (
-                        m.author == message.author and
-                        m.channel == message.channel and
-                        m.content.lower() in ['fruits', 'countries', 'household objects']
-                )
-
-            try:
-                # --- YOUR EXISTING CODE STAYS EXACTLY THE SAME ---
-                response = await client.wait_for('message', check=check, timeout=30.0)
-                response_embed = discord.Embed(
-                    description=f'You selected: **{response.content}**',
-                    color=discord.Color.orange()
-                )
-                response_embed.set_author(name=message.author.name, icon_url=message.author.avatar.url)
-                await message.channel.send(embed=response_embed)
-
-                # 1. Fetch the target word and context based on the 2nd JSON approach
-                theme_selected = response.content.lower()
-                selected_item = random.choice(word_pools[theme_selected])
-                target_word = selected_item['target']
-                target_context = selected_item['context']
-                print(f"The bot has chosen {target_word}")
-                attempts = 20
-
-                # 2. Send the NEW embed telling them to start guessing
-                game_embed = discord.Embed(
-                    title="Guess the Word!",
-                    description=(
-                        f"I have a word in mind for **{theme_selected.capitalize()}**.\n"
-                        f"Type your guess below!\n\n"
-                        f"**Attempts remaining:** {attempts}"
-                    ),
-                    color=discord.Color.blue()
-                )
-                game_embed.set_author(name=message.author.name, icon_url=message.author.avatar.url)
-                await message.channel.send(embed=game_embed)
-
-                # 3. Setup the check for the guessing loop
-                def guess_check(m):
-                    return m.author == message.author and m.channel == message.channel
-
-                # 4. The Guessing Loop
-                while attempts > 0:
-                    try:
-                        # Wait for the user to type a guess (60 second timeout per guess)
-                        guess_msg = await client.wait_for('message', check=guess_check, timeout=60.0)
-                        guess_text = guess_msg.content.lower().strip()
-
-                        words_in_guess = guess_text.split()
-                        known_words = spell.known(words_in_guess)
-
-                        if len(known_words) != len(words_in_guess) and guess_text != target_word:
-                            attempts -= 1
-
-                            if attempts > 0:
-                                unknown_embed = discord.Embed(
-                                    title="Word Not Recognized",
-                                    description=(
-                                        f"I could not interpret your word, which gives a score of **0%**\n\n"
-                                        f"**Attempts remaining:** {attempts}"
-                                    ),
-                                    color=discord.Color.dark_grey()
-                                )
-                                unknown_embed.set_author(name=message.author.name, icon_url=message.author.avatar.url)
-                                await message.channel.send(embed=unknown_embed)
-                            else:
-                                # Handle the edge case where their gibberish was their last attempt
-                                lose_embed = discord.Embed(
-                                    title="Game Over",
-                                    description=(
-                                        f"I could not interpret your word, which gives a score of **0%**\n\n"
-                                        f"You've run out of attempts. The word was: **{target_word}**"
-                                    ),
-                                    color=discord.Color.red()
-                                )
-                                lose_embed.set_author(name=message.author.name, icon_url=message.author.avatar.url)
-                                await message.channel.send(embed=lose_embed)
-
-                            continue
-
-                        # --- HYBRID SCORING ENGINE ---
-                        distance_km = None  # Keep track of this for the UI
-
-                        if theme_selected == "countries" and guess_text in country_coords:
-                            # 1. It's a country guess! Use Geographical Distance Scoring
-                            target_lat, target_lon = country_coords[target_word]
-                            guess_lat, guess_lon = country_coords[guess_text]
-
-                            distance_km = calculate_distance(guess_lat, guess_lon, target_lat, target_lon)
-
-                            if distance_km == 0:
-                                score = 100
-                            else:
-                                # Map the distance to a percentage (Max penalty around 15,000 km)
-                                score = max(0, int(100 - (distance_km / 150)))
-                        else:
-                            # 2. It's an adjective or a different theme! Use Hugging Face API
-                            score = await get_nlp_score(guess_text, target_word, target_context, message.channel)
-
-                        attempts -= 1
-
-                        # 5. Handle Outcomes and send a new message
-                        if score == 100:
-                            win_embed = discord.Embed(
-                                title="🎉 You Win!",
-                                description=(
-                                    f"I interpreted your guess as `{guess_text}`, which gives a score of **100%**!\n\n"
-                                    f"Congrats, you guessed the word: **{target_word}**"
-                                ),
-                                color=discord.Color.green()
-                            )
-                            win_embed.set_author(name=message.author.name, icon_url=message.author.avatar.url)
-                            await message.channel.send(embed=win_embed)
-                            break  # Exit the loop, game is over
-
-                        elif attempts > 0:
-                            # Create a dynamic message depending on if it was a distance guess or an NLP guess
-                            if distance_km is not None:
-                                feedback_msg = f"I interpreted your guess as `{guess_text}`. It is **{distance_km} km** away, giving a score of **{score}%**"
-                            else:
-                                feedback_msg = f"I interpreted your guess as `{guess_text}`, which gives a score of **{score}%**"
-
-                            fail_embed = discord.Embed(
-                                title="Keep Guessing!",
-                                description=(
-                                    f"{feedback_msg}\n\n"
-                                    f"**Attempts remaining:** {attempts}"
-                                ),
-                                color=discord.Color.orange()
-                            )
-                            fail_embed.set_author(name=message.author.name, icon_url=message.author.avatar.url)
-                            await message.channel.send(embed=fail_embed)
-
-                        else:
-                            # Dynamic message for losing on the last attempt
-                            if distance_km is not None:
-                                feedback_msg = f"I interpreted your guess as `{guess_text}`. It is **{distance_km} km** away, giving a score of **{score}%**"
-                            else:
-                                feedback_msg = f"I interpreted your guess as `{guess_text}`, which gives a score of **{score}%**"
-
-                            lose_embed = discord.Embed(
-                                title="Game Over",
-                                description=(
-                                    f"{feedback_msg}\n\n"
-                                    f"You've run out of attempts. The word was: **{target_word}**"
-                                ),
-                                color=discord.Color.red()
-                            )
-                            lose_embed.set_author(name=message.author.name, icon_url=message.author.avatar.url)
-                            await message.channel.send(embed=lose_embed)
-
-                    except asyncio.TimeoutError:
-                        # This triggers if they take too long to make a guess
-                        timeout_embed = discord.Embed(
-                            title="Session Timed Out",
-                            description="You took too long to guess, terminating session.",
-                            color=discord.Color.red()
-                        )
-                        timeout_embed.set_author(name=message.author.name, icon_url=message.author.avatar.url)
-                        await message.channel.send(embed=timeout_embed)
-                        break  # Exit the loop
-
-            except asyncio.TimeoutError:
-                # This triggers if they take too long to pick a theme (your existing logic)
-                response_embed = discord.Embed(
-                    title="Session Timed Out",
-                    description='You took too long to respond, terminating session.',
-                    color=discord.Color.red()
-                )
-                response_embed.set_author(name=message.author.name, icon_url=message.author.avatar.url)
-                await message.channel.send(embed=response_embed)
-
-            finally:
-                active_sessions.discard(user_id)
-            return
+        )
+        
+        response = chat.send_message(f"User {author_name} says: {message_content}")
+        return response.text
+    except Exception as e:
+        print(f"Gemini API Error: {e}")
+        return "I'm a little short circuited by you idiots, talk to me later."
